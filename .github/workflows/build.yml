@@ -9,9 +9,6 @@ jobs:
   build:
     runs-on: macos-26-intel
     timeout-minutes: 60
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,6 +18,7 @@ jobs:
           unzip -q -o iWook-iOS.zip -d src
           ls src
       - name: Select Xcode
+        timeout-minutes: 5
         run: |
           XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -1)
           if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode*.app | grep -viE 'beta' | sort -V | tail -1); fi
@@ -28,11 +26,30 @@ jobs:
           sudo xcode-select -s "$XC/Contents/Developer"
           xcodebuild -version
       - name: Install tools
-        run: brew install xcodegen ldid
+        timeout-minutes: 8
+        run: |
+          mkdir -p "$HOME/tools/bin"
+          cd "$HOME/tools"
+          curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q -o xcodegen.zip
+          XG=$(find "$HOME/tools" -type f -name xcodegen -perm -u+x | head -1)
+          echo "XcodeGen: $XG"
+          test -n "$XG"
+          echo "$(dirname "$XG")" >> "$GITHUB_PATH"
+          if curl -fsSL --retry 3 -o bin/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64; then
+            chmod +x bin/ldid
+            echo "$HOME/tools/bin" >> "$GITHUB_PATH"
+          else
+            echo "ldid download failed, will use codesign"
+          fi
       - name: Generate project
+        timeout-minutes: 5
         working-directory: src/iWook-iOS
-        run: xcodegen generate
+        run: |
+          xcodegen --version
+          xcodegen generate
       - name: Build app
+        timeout-minutes: 35
         working-directory: src/iWook-iOS
         run: |
           set -o pipefail
@@ -52,6 +69,7 @@ jobs:
           name: build-log
           path: build.log
       - name: Package IPA
+        timeout-minutes: 5
         working-directory: src/iWook-iOS
         run: |
           APP=$(find build/Build/Products -maxdepth 2 -name "*.app" -type d | head -1)
@@ -61,7 +79,11 @@ jobs:
           EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
           test -f "$APP/$EXE"
           xattr -cr "$APP"
-          ldid -S "$APP/$EXE"
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$APP/$EXE"
+          else
+            codesign --force --sign - "$APP"
+          fi
           rm -rf pkg && mkdir -p pkg/Payload
           cp -R "$APP" pkg/Payload/
           cd pkg && zip -qr -X ../iWook.ipa Payload && cd ..
@@ -69,9 +91,4 @@ jobs:
           cp iWook.ipa "$GITHUB_WORKSPACE/iWook.ipa"
       - name: Publish release
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "ios-build-${{ github.run_number }}" iWook.ipa \
-            --title "iWook iOS 1.0 (build ${{ github.run_number }})" \
-            --notes "نسخة iOS تلقائية من GitHub Actions (بدون توقيع، للتثبيت بـ TrollStore أو التوقيع الذاتي)" \
-            --latest
+          GH_TOKEN: ${{
